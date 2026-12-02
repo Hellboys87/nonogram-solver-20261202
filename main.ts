@@ -47,6 +47,13 @@ interface Scratch {
   b1: Uint8Array;
   canFill: Uint8Array;
   canEmpty: Uint8Array;
+  cnt0: Int32Array;
+  cnt1: Int32Array;
+  dc0: Int32Array;
+  dc1: Int32Array;
+  dch: Int8Array;
+  suf: Float64Array;
+  colPref: Int32Array;
   lineBuf: Int8Array;
   forced: Int8Array;
   queue: Int32Array;
@@ -71,6 +78,13 @@ function initScratch(width: number, height: number, rows: number[][], cols: numb
     b1: new Uint8Array((maxN + 1) * w),
     canFill: new Uint8Array(maxN),
     canEmpty: new Uint8Array(maxN),
+    cnt0: new Int32Array((maxN + 1) * w),
+    cnt1: new Int32Array((maxN + 1) * w),
+    dc0: new Int32Array((maxN + 1) * w),
+    dc1: new Int32Array((maxN + 1) * w),
+    dch: new Int8Array((maxN + 1) * w),
+    suf: new Float64Array((maxN + 2) * w),
+    colPref: new Int32Array(maxN + 1),
     lineBuf: new Int8Array(maxN),
     forced: new Int8Array(maxN),
     queue: new Int32Array(width * height + height + width + 16),
@@ -287,6 +301,773 @@ function propagate(grid: Int8Array, width: number, height: number, rows: number[
 }
 
 // ---------------------------------------------------------------------------
+// Line-placement branching (REVISER): count and enumerate the placements of
+// one line that are consistent with its known cells, using the same
+// forward/backward DP shape as solveLine (boolean version) but with capped
+// counts. A full-line branch forces dozens of cells at once, so one branch
+// cascades far more than a single-cell guess.
+// ---------------------------------------------------------------------------
+
+const COUNT_CAP = 100000; // counts saturate here; only "small" matters
+const BRANCH_CAP = 16; // branch on a line with at most this many placements
+// (Small counts only: i001-i004 branch on count-2 lines and solve at once,
+// while i006's 28-108-placement lines make full-line branching wander —
+// there the single-cell fallback (which solved i006 in 88 nodes) wins.
+// Counts in the thousands on the big puzzles are far above the cap, so
+// those fall back and fail fast, leaving time for the LS/LNS shot.)
+const DEBUG = process.env.NONOGRAM_DEBUG === '1';
+let debugBranchLogs = 0;
+
+// Number of placements of `clue` consistent with `cells`, capped at COUNT_CAP.
+// 0 means contradiction. Same recurrence as solveLine's DP, with counts.
+function countPlacements(cells: Int8Array, clue: number[]): number {
+  const n = cells.length;
+  const k = clue.length;
+  const s = scratch!;
+  const emptyPref = s.emptyPref;
+  const blockOk = s.blockOk;
+  const c0 = s.cnt0;
+  const c1 = s.cnt1;
+  emptyPref[0] = 0;
+  for (let i = 0; i < n; i++) emptyPref[i + 1] = emptyPref[i] + (cells[i] === EMPTY ? 1 : 0);
+  const stride = n + 1;
+  for (let j = 0; j < k; j++) {
+    const len = clue[j]!;
+    const base = j * stride;
+    for (let st = 0; st + len <= n; st++) {
+      blockOk[base + st] = emptyPref[st + len] - emptyPref[st] === 0 ? 1 : 0;
+    }
+  }
+  const w = k + 1;
+  for (let j = 0; j <= k; j++) {
+    c0[j] = 0;
+    c1[j] = 0;
+    c0[n * w + j] = 0;
+    c1[n * w + j] = 0;
+  }
+  c0[0] = 1;
+  for (let i = 0; i < n; i++) {
+    const gapOk = cells[i] !== FILLED;
+    for (let j = 0; j <= k; j++) {
+      const sum = c0[i * w + j] + c1[i * w + j];
+      c0[(i + 1) * w + j] = gapOk ? (sum >= COUNT_CAP ? COUNT_CAP : sum) : 0;
+      if (j > 0) {
+        const len = clue[j - 1]!;
+        const st = i + 1 - len;
+        c1[(i + 1) * w + j] = st >= 0 && blockOk[(j - 1) * stride + st] ? c0[st * w + (j - 1)] : 0;
+      } else {
+        c1[(i + 1) * w + j] = 0;
+      }
+    }
+  }
+  const total = c0[n * w + k] + c1[n * w + k];
+  return total >= COUNT_CAP ? COUNT_CAP : total;
+}
+
+// Fill the boolean forward/backward DP tables in scratch for one line.
+// Same computation as solveLine's DP part, factored out so enumeration can
+// prune with it. Returns false when no placement is consistent.
+function computeLineDP(cells: Int8Array, clue: number[]): boolean {
+  const n = cells.length;
+  const k = clue.length;
+  const s = scratch!;
+  const emptyPref = s.emptyPref;
+  const blockOk = s.blockOk;
+  const f0 = s.f0;
+  const f1 = s.f1;
+  const b0 = s.b0;
+  const b1 = s.b1;
+  if (k === 0) {
+    for (let i = 0; i < n; i++) if (cells[i] === FILLED) return false;
+    return true;
+  }
+  emptyPref[0] = 0;
+  for (let i = 0; i < n; i++) emptyPref[i + 1] = emptyPref[i] + (cells[i] === EMPTY ? 1 : 0);
+  const stride = n + 1;
+  for (let j = 0; j < k; j++) {
+    const len = clue[j]!;
+    const base = j * stride;
+    for (let st = 0; st + len <= n; st++) {
+      blockOk[base + st] = emptyPref[st + len] - emptyPref[st] === 0 ? 1 : 0;
+    }
+  }
+  const w = k + 1;
+  for (let j = 0; j <= k; j++) {
+    f0[j] = 0;
+    f1[j] = 0;
+    b0[n * w + j] = 0;
+    b1[n * w + j] = 0;
+  }
+  f0[0] = 1;
+  for (let i = 0; i < n; i++) {
+    const gapOk = cells[i] !== FILLED;
+    for (let j = 0; j <= k; j++) {
+      f0[(i + 1) * w + j] = gapOk && (f0[i * w + j] || (j > 0 && f1[i * w + j])) ? 1 : 0;
+      if (j > 0) {
+        const len = clue[j - 1]!;
+        const st = i + 1 - len;
+        f1[(i + 1) * w + j] = st >= 0 && blockOk[(j - 1) * stride + st] && f0[st * w + (j - 1)] ? 1 : 0;
+      }
+    }
+  }
+  if (!f0[n * w + k] && !f1[n * w + k]) return false;
+  b0[n * w + k] = 1;
+  for (let i = n - 1; i >= 0; i--) {
+    const gapOk = cells[i] !== FILLED;
+    for (let j = 0; j <= k; j++) {
+      b0[i * w + j] = gapOk && (b0[(i + 1) * w + j] || (j < k && b1[(i + 1) * w + j])) ? 1 : 0;
+      if (j < k) {
+        const len = clue[j]!;
+        b1[i * w + j] = i + len <= n && blockOk[j * stride + i] && b0[(i + len) * w + (j + 1)] ? 1 : 0;
+      }
+    }
+  }
+  return true;
+}
+
+// Enumerate every consistent placement of one line as an array of block start
+// positions, in deterministic (lexicographic) order. Returns null when the
+// line is inconsistent or the placement count exceeds `cap`.
+function enumeratePlacements(cells: Int8Array, clue: number[], cap: number): number[][] | null {
+  const n = cells.length;
+  const k = clue.length;
+  if (!computeLineDP(cells, clue)) return null;
+  if (k === 0) return [[]];
+  const s = scratch!;
+  const f0 = s.f0;
+  const b0 = s.b0;
+  const blockOk = s.blockOk;
+  const stride = n + 1;
+  const w = k + 1;
+  const filledPref = new Int32Array(n + 1);
+  for (let i = 0; i < n; i++) filledPref[i + 1] = filledPref[i] + (cells[i] === FILLED ? 1 : 0);
+  // Minimum cells the blocks j..k-1 need (blocks plus one mandatory gap each).
+  const sufMin = new Array<number>(k + 1).fill(0);
+  for (let j = k - 1; j >= 0; j--) sufMin[j] = sufMin[j + 1] + clue[j]! + (j + 1 < k ? 1 : 0);
+  const out: number[][] = [];
+  const starts: number[] = new Array<number>(k).fill(0);
+  let overCap = false;
+  const rec = (j: number, pos: number): void => {
+    if (overCap) return;
+    // The cell right after the previous block is a mandatory gap: if it is
+    // known-filled, this whole branch is dead. (The gap checks below cover
+    // [pos, st) and the tail, but never this single cell.)
+    if (j > 0 && cells[pos - 1] === FILLED) return;
+    if (j === k) {
+      // No filled cell may be left uncovered after the last block. (pos can
+      // exceed n when the last block ends exactly at the line's end.)
+      if (filledPref[n] - filledPref[Math.min(pos, n)] === 0) {
+        out.push(starts.slice());
+        if (out.length >= cap) overCap = true;
+      }
+      return;
+    }
+    const len = clue[j]!;
+    const maxS = n - sufMin[j]!;
+    for (let st = pos; st <= maxS; st++) {
+      // Gap cells [pos, st) must not cover a known-filled cell; the gap only
+      // grows with st, so a violation here ends the loop for this block.
+      if (filledPref[st] - filledPref[pos] !== 0) break;
+      if (!f0[st * w + j]) continue;
+      if (!blockOk[j * stride + st]) continue;
+      if (!b0[(st + len) * w + (j + 1)]) continue;
+      starts[j] = st;
+      rec(j + 1, st + len + 1);
+      if (overCap) return;
+    }
+  };
+  rec(0, 0);
+  return overCap ? null : out;
+}
+
+interface LineBranch {
+  isRow: boolean;
+  idx: number;
+  placements: number[][];
+  count: number;
+}
+
+// Pick the line (row or column) with the fewest consistent placements > 1,
+// as long as that count is within BRANCH_CAP. Returns null when every line
+// with unknowns has either 1 placement (already forced by propagation) or
+// more than BRANCH_CAP placements.
+function pickLineBranch(grid: Int8Array, width: number, height: number, rows: number[][], cols: number[][]): LineBranch | null {
+  const s = scratch!;
+  const lineBuf = s.lineBuf;
+  let best: LineBranch | null = null;
+  let bestCount = BRANCH_CAP + 1;
+  let minAny = Infinity;
+  const consider = (isRow: boolean, idx: number, len: number, clue: number[]): void => {
+    let unknowns = 0;
+    if (isRow) {
+      const base = idx * width;
+      for (let i = 0; i < len; i++) { lineBuf[i] = grid[base + i]!; if (lineBuf[i] === UNKNOWN) unknowns++; }
+    } else {
+      for (let i = 0; i < len; i++) { lineBuf[i] = grid[i * width + idx]!; if (lineBuf[i] === UNKNOWN) unknowns++; }
+    }
+    if (unknowns === 0) return;
+    const count = countPlacements(lineBuf.subarray(0, len), clue);
+    if (count >= 2 && count < minAny) minAny = count;
+    if (count >= 2 && count < bestCount) {
+      const placements = enumeratePlacements(lineBuf.subarray(0, len), clue, BRANCH_CAP + 1);
+      if (placements && placements.length === count) {
+        bestCount = count;
+        best = { isRow, idx, placements, count };
+      }
+    }
+  };
+  for (let y = 0; y < height; y++) consider(true, y, width, rows[y]!);
+  for (let x = 0; x < width; x++) consider(false, x, height, cols[x]!);
+  if (DEBUG && debugBranchLogs < 8) {
+    debugBranchLogs++;
+    console.error(`[dbg] pickLineBranch -> ${best ? `${best.isRow ? 'row' : 'col'} ${best.idx} count=${best.count}` : `none (minAny=${minAny})`}`);
+  }
+  return best;
+}
+
+function setLineCell(grid: Int8Array, width: number, isRow: boolean, idx: number, i: number, v: number): void {
+  grid[isRow ? idx * width + i : i * width + idx] = v;
+}
+
+// ---------------------------------------------------------------------------
+// Local-search fallback (REVISER): when exact DFS fails, search over row
+// placements. A state assigns every row one placement satisfying its clue
+// exactly, so rows are always satisfied; the cost is the sum over columns
+// of the minimum Hamming distance to a valid column placement. Moves shift
+// one block by one cell inside its row, or re-sample a whole row.
+// Simulated annealing with a PRNG seeded purely from the puzzle content
+// (FNV-1a over the clues), so repeated runs are byte-identical.
+// ---------------------------------------------------------------------------
+
+function fnvSeed(rows: number[][], cols: number[][], width: number, height: number): number {
+  let h = 0x811c9dc5;
+  const mix = (v: number): void => {
+    h ^= v & 0xff; h = Math.imul(h, 0x01000193);
+    h ^= (v >>> 8) & 0xff; h = Math.imul(h, 0x01000193);
+  };
+  mix(width); mix(height);
+  for (const c of rows) for (const v of c) mix(v + 1);
+  for (const c of cols) for (const v of c) mix(v + 1);
+  return h >>> 0;
+}
+
+function mulberry32(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a |= 0; a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+const SAMPLE_CAP = 1e12;
+
+// Sample one placement of `clue` in a line of length n, roughly uniformly,
+// via suffix placement counts (capped). Returns block start positions.
+function samplePlacement(clue: number[], n: number, rand: () => number): number[] {
+  const k = clue.length;
+  const s = scratch!;
+  const suf = s.suf;
+  const w = k + 1;
+  // suf[i][j]: # ways to place blocks j..k-1 inside [i, n) (next block may
+  // start at i, or cell i stays empty). suf[i][j] = suf[i+1][j] +
+  // suf[i+len_j+1][j+1] (block j at [i, i+len_j), cell i+len_j is its gap).
+  for (let j = 0; j <= k; j++) {
+    suf[n * w + j] = j === k ? 1 : 0;
+    suf[(n + 1) * w + j] = j === k ? 1 : 0;
+  }
+  for (let i = n - 1; i >= 0; i--) {
+    for (let j = 0; j <= k; j++) {
+      let v = suf[(i + 1) * w + j];
+      if (j < k) {
+        const len = clue[j]!;
+        if (i + len <= n) v += suf[(i + len + 1) * w + (j + 1)];
+      }
+      suf[i * w + j] = v >= SAMPLE_CAP ? SAMPLE_CAP : v;
+    }
+  }
+  const starts: number[] = [];
+  let i = 0;
+  let j = 0;
+  while (j < k && i <= n) {
+    const len = clue[j]!;
+    const wEmpty = suf[(i + 1) * w + j];
+    const wBlock = i + len <= n ? suf[(i + len + 1) * w + (j + 1)] : 0;
+    const total = wEmpty + wBlock;
+    if (total <= 0) break; // infeasible clue; cannot happen for valid puzzles
+    if (rand() * total < wBlock) {
+      starts.push(i);
+      i = i + len + 1;
+      j++;
+    } else {
+      i++;
+    }
+  }
+  return starts;
+}
+
+// DP for one column's minimum Hamming distance to a valid placement.
+// Fills scratch dc0/dc1/dch; returns the minimum distance.
+function columnCostDP(grid: Int8Array, width: number, x: number, height: number, clue: number[]): number {
+  const n = height;
+  const k = clue.length;
+  const INF = 1e9;
+  const s = scratch!;
+  const dc0 = s.dc0;
+  const dc1 = s.dc1;
+  const dch = s.dch;
+  const pref = s.colPref;
+  pref[0] = 0;
+  for (let i = 0; i < n; i++) pref[i + 1] = pref[i] + (grid[i * width + x] === FILLED ? 1 : 0);
+  const w = k + 1;
+  for (let j = 0; j <= k; j++) { dc0[j] = INF; dc1[j] = INF; dch[j] = 0; }
+  dc0[0] = 0;
+  for (let i = 0; i < n; i++) {
+    const gapCost = grid[i * width + x] === FILLED ? 1 : 0;
+    for (let j = 0; j <= k; j++) {
+      const a = dc0[i * w + j];
+      const b = dc1[i * w + j];
+      const prev = a < b ? a : b;
+      dc0[(i + 1) * w + j] = prev >= INF ? INF : prev + gapCost;
+      dch[(i + 1) * w + j] = a <= b ? 0 : 1;
+      if (j > 0) {
+        const len = clue[j - 1]!;
+        const st = i + 1 - len;
+        if (st >= 0) {
+          const base = dc0[st * w + (j - 1)];
+          // Block cells that are currently empty each cost 1 to flip.
+          dc1[(i + 1) * w + j] = base >= INF ? INF : base + (len - (pref[st + len] - pref[st]));
+        } else {
+          dc1[(i + 1) * w + j] = INF;
+        }
+      } else {
+        dc1[(i + 1) * w + j] = INF;
+      }
+    }
+  }
+  const a = dc0[n * w + k];
+  const b = dc1[n * w + k];
+  return a < b ? a : b;
+}
+
+// Minimum Hamming distance between column x's current cells and any
+// placement of its clue. 0 means the column is satisfied.
+function columnCost(grid: Int8Array, width: number, x: number, height: number, clue: number[]): number {
+  return columnCostDP(grid, width, x, height, clue);
+}
+
+// The valid placement of column x closest (Hamming) to its current cells:
+// writes FILLED/EMPTY into `out` (length height) and returns the distance.
+function columnDesired(grid: Int8Array, width: number, x: number, height: number, clue: number[], out: Int8Array): number {
+  const cost = columnCostDP(grid, width, x, height, clue);
+  const n = height;
+  const k = clue.length;
+  const s = scratch!;
+  const dc0 = s.dc0;
+  const dc1 = s.dc1;
+  const dch = s.dch;
+  const w = k + 1;
+  for (let i = 0; i < n; i++) out[i] = EMPTY;
+  let i = n;
+  let j = k;
+  let kind = dc1[n * w + k] < dc0[n * w + k] ? 1 : 0; // 1 = block ends at i
+  while (i > 0) {
+    if (kind === 1) {
+      const len = clue[j - 1]!;
+      const st = i - len;
+      for (let t = st; t < i; t++) out[t] = FILLED;
+      i = st;
+      j--;
+      kind = 0;
+    } else {
+      // Gap state at i: cell i-1 is empty; step back to the previous state.
+      const ch = dch[i * w + j];
+      i--;
+      kind = ch;
+    }
+    if (j === 0 && kind === 0) {
+      // No blocks left; the rest of the column (cells [0, i)) is empty.
+      break;
+    }
+  }
+  return cost;
+}
+
+// Check a complete grid against every row and column clue.
+function verifyGrid(grid: Int8Array, width: number, height: number, rows: number[][], cols: number[][]): boolean {
+  const clueOf = (get: (i: number) => number, n: number, clue: number[]): boolean => {
+    let run = 0;
+    let bi = 0;
+    for (let i = 0; i < n; i++) {
+      if (get(i) === FILLED) run++;
+      else if (run > 0) {
+        if (bi >= clue.length || clue[bi] !== run) return false;
+        bi++;
+        run = 0;
+      }
+    }
+    if (run > 0) {
+      if (bi >= clue.length || clue[bi] !== run) return false;
+      bi++;
+    }
+    return bi === clue.length;
+  };
+  for (let y = 0; y < height; y++) {
+    if (!clueOf((i) => grid[y * width + i]!, width, rows[y]!)) return false;
+  }
+  for (let x = 0; x < width; x++) {
+    if (!clueOf((i) => grid[i * width + x]!, height, cols[x]!)) return false;
+  }
+  return true;
+}
+
+// Best placement of `clue` in a line of length n minimizing the sum of
+// per-cell costs: fCost[x] when cell x is filled, eCost[x] when empty.
+// Weighted line DP; writes block starts into `out`, returns the minimum sum.
+function bestWeightedPlacement(clue: number[], fCost: Int32Array, eCost: Int32Array, n: number, out: number[]): number {
+  const k = clue.length;
+  const s = scratch!;
+  const w0 = s.dc0;
+  const w1 = s.dc1;
+  const ch = s.dch;
+  const prefF = s.colPref;
+  prefF[0] = 0;
+  for (let i = 0; i < n; i++) prefF[i + 1] = prefF[i] + fCost[i]!;
+  const INF = 1e9;
+  const w = k + 1;
+  for (let j = 0; j <= k; j++) { w0[j] = INF; w1[j] = INF; ch[j] = 0; }
+  w0[0] = 0;
+  for (let i = 0; i < n; i++) {
+    for (let j = 0; j <= k; j++) {
+      const a = w0[i * w + j];
+      const b = w1[i * w + j];
+      const prev = a < b ? a : b;
+      w0[(i + 1) * w + j] = prev >= INF ? INF : prev + eCost[i]!;
+      ch[(i + 1) * w + j] = a <= b ? 0 : 1;
+      if (j > 0) {
+        const len = clue[j - 1]!;
+        const st = i + 1 - len;
+        if (st >= 0) {
+          const base = w0[st * w + (j - 1)];
+          w1[(i + 1) * w + j] = base >= INF ? INF : base + (prefF[st + len] - prefF[st]);
+        } else {
+          w1[(i + 1) * w + j] = INF;
+        }
+      } else {
+        w1[(i + 1) * w + j] = INF;
+      }
+    }
+  }
+  const cost = w0[n * w + k] < w1[n * w + k] ? w0[n * w + k] : w1[n * w + k];
+  out.length = 0;
+  const rev: number[] = [];
+  let i = n;
+  let j = k;
+  let kind = w1[n * w + k] < w0[n * w + k] ? 1 : 0;
+  while (i > 0) {
+    if (kind === 1) {
+      const len = clue[j - 1]!;
+      const st = i - len;
+      rev.push(st);
+      i = st;
+      j--;
+      kind = 0;
+    } else {
+      kind = ch[i * w + j]!;
+      i--;
+    }
+    if (j === 0 && kind === 0) break;
+  }
+  for (let t = rev.length - 1; t >= 0; t--) out.push(rev[t]!);
+  return cost;
+}
+
+interface LocalSearchResult {
+  solved: Int8Array | null;
+  bestGrid: Int8Array | null;
+  bestRows: number[][] | null;
+  bestCost: number;
+}
+
+function localSearch(p: { width: number; height: number; rows: number[][]; cols: number[][] }): LocalSearchResult {
+  const { width, height, rows, cols } = p;
+  const cells = width * height;
+  const seed = fnvSeed(rows, cols, width, height);
+  const maxAttempts = 2;
+  const maxPerturbs = 5;
+  // Row state: block starts per row. Grid derived from it (rows always valid).
+  const rowStarts: number[][] = new Array(height);
+  const grid = new Int8Array(cells);
+  const colCost = new Int32Array(width);
+  let totalCost = 0;
+
+  const paintRow = (y: number, starts: number[]): void => {
+    const base = y * width;
+    for (let x = 0; x < width; x++) grid[base + x] = EMPTY;
+    const clue = rows[y]!;
+    for (let j = 0; j < clue.length; j++) {
+      const st = starts[j]!;
+      for (let x = st; x < st + clue[j]!; x++) grid[base + x] = FILLED;
+    }
+  };
+
+  const recomputeCosts = (): number => {
+    let total = 0;
+    for (let x = 0; x < width; x++) { colCost[x] = columnCost(grid, width, x, height, cols[x]!); total += colCost[x]; }
+    return total;
+  };
+
+  // Best state seen (for reheat restarts).
+  let bestCost = Infinity;
+  let bestGrid: Int8Array | null = null;
+  let bestRows: number[][] | null = null;
+  const saveBest = (): void => {
+    if (totalCost >= bestCost) return;
+    bestCost = totalCost;
+    bestGrid = grid.slice();
+    bestRows = rowStarts.map((r) => r.slice());
+  };
+  const restoreBest = (): void => {
+    if (!bestGrid || !bestRows) return;
+    grid.set(bestGrid);
+    for (let y = 0; y < height; y++) rowStarts[y] = bestRows[y]!.slice();
+    totalCost = recomputeCosts();
+  };
+
+  // Exact coordinate-descent step for one row: for each column, the cost of
+  // the column if this row's cell were filled vs empty (one flipped DP per
+  // cell), then the weighted line DP picks the placement minimizing the
+  // resulting TOTAL cost. Applies the move only when it strictly improves.
+  // Returns true when the row changed.
+  const fCost = new Int32Array(width);
+  const eCost = new Int32Array(width);
+  const gwStarts: number[] = [];
+  const gwRow = new Int8Array(width);
+  const gwChanged: number[] = [];
+  const guidedMove = (y: number): boolean => {
+    const base = y * width;
+    for (let x = 0; x < width; x++) {
+      if (grid[base + x] === FILLED) {
+        fCost[x] = colCost[x];
+        grid[base + x] = EMPTY;
+        eCost[x] = columnCost(grid, width, x, height, cols[x]!);
+        grid[base + x] = FILLED;
+      } else {
+        eCost[x] = colCost[x];
+        grid[base + x] = FILLED;
+        fCost[x] = columnCost(grid, width, x, height, cols[x]!);
+        grid[base + x] = EMPTY;
+      }
+    }
+    const newTotal = bestWeightedPlacement(rows[y]!, fCost, eCost, width, gwStarts);
+    if (newTotal >= totalCost) return false;
+    const clue = rows[y]!;
+    const k = clue.length;
+    gwRow.fill(EMPTY, 0, width);
+    for (let j = 0; j < k; j++) {
+      const st = gwStarts[j]!;
+      for (let x = st; x < st + clue[j]!; x++) gwRow[x] = FILLED;
+    }
+    gwChanged.length = 0;
+    for (let x = 0; x < width; x++) if (gwRow[x] !== grid[base + x]) gwChanged.push(x);
+    for (const x of gwChanged) grid[base + x] = gwRow[x];
+    for (const x of gwChanged) {
+      const c = columnCost(grid, width, x, height, cols[x]!);
+      totalCost += c - colCost[x];
+      colCost[x] = c;
+    }
+    rowStarts[y] = gwStarts.slice();
+    return true;
+  };
+
+  // One descent sweep over rows in random order; returns true on improvement.
+  const rowOrder: number[] = Array.from({ length: height }, (_, i) => i);
+  const descentSweep = (rand: () => number): boolean => {
+    for (let i = height - 1; i > 0; i--) {
+      const j = Math.floor(rand() * (i + 1));
+      const t = rowOrder[i]!;
+      rowOrder[i] = rowOrder[j]!;
+      rowOrder[j] = t;
+    }
+    let improved = false;
+    for (const y of rowOrder) if (guidedMove(y)) improved = true;
+    return improved;
+  };
+
+  // Strong-kick perturbation: re-sample several whole rows, then shift a few blocks.
+  const perturb = (rand: () => number, count: number): void => {
+    const rowsToKick = 3 + Math.floor(rand() * 6);
+    for (let n = 0; n < rowsToKick; n++) {
+      const y = Math.floor(rand() * height);
+      rowStarts[y] = samplePlacement(rows[y]!, width, rand);
+      paintRow(y, rowStarts[y]!);
+    }
+    for (let n = 0; n < count; n++) {
+      const y = Math.floor(rand() * height);
+      const clue = rows[y]!;
+      const k = clue.length;
+      if (k === 0) continue;
+      const cur = rowStarts[y]!;
+      const j = Math.floor(rand() * k);
+      const dir = rand() < 0.5 ? -1 : 1;
+      const st = cur[j]!;
+      const len = clue[j]!;
+      if (dir === 1) {
+        const gap = (j + 1 < k ? cur[j + 1]! : width) - (st + len);
+        if (gap >= 2) {
+          const d = 1 + Math.floor(rand() * Math.min(4, gap - 1));
+          const next = cur.slice();
+          next[j] = st + d;
+          rowStarts[y] = next;
+          paintRow(y, next);
+        }
+      } else {
+        const gap = st - (j > 0 ? cur[j - 1]! + clue[j - 1]! : -1);
+        if (gap >= 2) {
+          const d = 1 + Math.floor(rand() * Math.min(4, gap - 1));
+          const next = cur.slice();
+          next[j] = st - d;
+          rowStarts[y] = next;
+          paintRow(y, next);
+        }
+      }
+    }
+    totalCost = recomputeCosts();
+  };
+
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const rand = mulberry32((seed ^ Math.imul(attempt + 1, 0x9e3779b9)) >>> 0);
+    const fromBest = attempt > 0 && attempt % 2 === 1;
+    if (fromBest && bestGrid && bestRows) {
+      restoreBest();
+    } else {
+      for (let y = 0; y < height; y++) {
+        rowStarts[y] = samplePlacement(rows[y]!, width, rand);
+        paintRow(y, rowStarts[y]!);
+      }
+      totalCost = recomputeCosts();
+    }
+    if (totalCost === 0 && verifyGrid(grid, width, height, rows, cols)) {
+      saveBest();
+      return { solved: grid.slice(), bestGrid, bestRows, bestCost };
+    }
+    saveBest();
+    if (DEBUG) console.error(`[dbg] ls attempt ${attempt} ${fromBest ? 'reheat' : 'fresh'} start cost=${totalCost}`);
+
+    let perturbs = 0;
+    for (;;) {
+      // Descent: sweeps until a full sweep improves nothing.
+      let sweeps = 0;
+      while (descentSweep(rand)) {
+        sweeps++;
+        if (totalCost === 0) break;
+        if (sweeps > 12) break;
+      }
+      if (DEBUG) console.error(`[dbg] ls attempt ${attempt} descended cost=${totalCost} sweeps=${sweeps} best=${bestCost}`);
+      if (totalCost === 0) break;
+      saveBest();
+      if (perturbs >= maxPerturbs) break;
+      perturbs++;
+      restoreBest();
+      perturb(rand, 5 + Math.floor(rand() * 20));
+      saveBest();
+      if (DEBUG && perturbs % 5 === 0) console.error(`[dbg] ls attempt ${attempt} perturb ${perturbs} cost=${totalCost} best=${bestCost}`);
+    }
+    if (DEBUG) console.error(`[dbg] ls attempt ${attempt} end cost=${totalCost} best=${bestCost} perturbs=${perturbs}`);
+    if (totalCost === 0 && verifyGrid(grid, width, height, rows, cols)) {
+      return { solved: grid.slice(), bestGrid, bestRows, bestCost };
+    }
+    if (bestCost === 0 && bestGrid && verifyGrid(bestGrid, width, height, rows, cols)) {
+      return { solved: bestGrid.slice(), bestGrid, bestRows, bestCost };
+    }
+  }
+  return { solved: null, bestGrid, bestRows, bestCost };
+}
+
+// ---------------------------------------------------------------------------
+// Large-Neighbourhood Search (REVISER): start from the local search's best
+// (near-solution) state and repeatedly "destroy" a few suspect rows — the
+// rows that disagree with the violated columns' closest valid placements —
+// then re-solve ONLY those rows exactly with the DFS. With most rows fixed,
+// every column has few unknowns, so placement counts collapse, propagation
+// is strong, and the exact solver is fast and decisive. A destroy set that
+// covers the wrong rows yields a full solution; the others fail fast.
+// ---------------------------------------------------------------------------
+
+function lns(p: { width: number; height: number; rows: number[][]; cols: number[][] }, bestGrid: Int8Array, bestRows: number[][], bestCost: number): Int8Array | null {
+  const { width, height, rows, cols } = p;
+  const seed = fnvSeed(rows, cols, width, height);
+  const rand = mulberry32((seed ^ 0x51ab3f) >>> 0);
+  const maxRounds = 40;
+  const lnsNodes = 3000;
+  const curGrid = bestGrid.slice();
+  const curColCost = new Int32Array(width);
+  const recompute = (): number => {
+    let t = 0;
+    for (let x = 0; x < width; x++) { curColCost[x] = columnCost(curGrid, width, x, height, cols[x]!); t += curColCost[x]; }
+    return t;
+  };
+  let curCost = recompute();
+  const desired = new Int8Array(height);
+  const scores = new Float64Array(height);
+  const savedBudget = nodeBudget;
+  for (let round = 0; round < maxRounds; round++) {
+    if (curCost === 0 && verifyGrid(curGrid, width, height, rows, cols)) {
+      nodeBudget = savedBudget;
+      return curGrid.slice();
+    }
+    // Suspect rows: those disagreeing with violated columns' desired pattern.
+    scores.fill(0);
+    let violated = 0;
+    for (let x = 0; x < width; x++) {
+      if (curColCost[x] <= 0) continue;
+      violated++;
+      columnDesired(curGrid, width, x, height, cols[x]!, desired);
+      for (let y = 0; y < height; y++) if (curGrid[y * width + x] !== desired[y]) scores[y] += 1;
+    }
+    if (violated === 0) break;
+    // Destroy set: K rows sampled without replacement, weighted by suspicion.
+    // K is large on purpose: with a small destroy set the remaining fixed
+    // rows are already mutually contradictory (the near-solution's rows are
+    // individually valid but jointly inconsistent), so the subproblem refutes
+    // in 1 node. Unfixing ~half the rows leaves a consistent core.
+    const K = 15 + Math.floor(rand() * 11);
+    const used = new Uint8Array(height);
+    const S: number[] = [];
+    for (let n = 0; n < K; n++) {
+      let totalW = 0;
+      for (let y = 0; y < height; y++) if (!used[y]) totalW += scores[y] + 0.5;
+      let r = rand() * totalW;
+      let pick = -1;
+      for (let y = 0; y < height; y++) {
+        if (used[y]) continue;
+        r -= scores[y] + 0.5;
+        if (r <= 0) { pick = y; break; }
+      }
+      if (pick < 0) {
+        for (let y = 0; y < height; y++) if (!used[y]) { pick = y; break; }
+      }
+      if (pick < 0) break;
+      used[pick] = 1;
+      S.push(pick);
+    }
+    const partial = curGrid.slice();
+    for (const y of S) for (let x = 0; x < width; x++) partial[y * width + x] = UNKNOWN;
+    nodeBudget = lnsNodes;
+    nodesUsed = 0;
+    const solved = search(partial, width, height, rows, cols, null);
+    if (DEBUG && round % 10 === 0) console.error(`[dbg] lns round ${round} cost=${curCost} K=${K} nodes=${nodesUsed} solved=${!!solved}`);
+    if (solved) {
+      nodeBudget = savedBudget;
+      return solved;
+    }
+  }
+  nodeBudget = savedBudget;
+  return null;
+}
+
+// ---------------------------------------------------------------------------
 // Search: DFS with backtracking, node budget scaled to puzzle size.
 // ---------------------------------------------------------------------------
 
@@ -326,7 +1107,37 @@ function search(grid: Int8Array, width: number, height: number, rows: number[][]
   const status = propagate(grid, width, height, rows, cols, dirty);
   if (status === 1) return grid;
   if (status === -1) return null;
-  // Stuck: branch on the most constrained line's first unknown cell, FILLED first.
+  // Stuck: branch on ONE FULL LINE — the row/column with the fewest
+  // consistent placements. Each branch applies a whole placement, forcing
+  // dozens of cells at once, so the cascade dwarfs a single-cell guess.
+  const branch = pickLineBranch(grid, width, height, rows, cols);
+  if (branch) {
+    const { isRow, idx, placements } = branch;
+    const len = isRow ? width : height;
+    const clue = isRow ? rows[idx]! : cols[idx]!;
+    // Every perpendicular line touches the branched line and may gain info.
+    const perp: number[] = [];
+    if (isRow) { for (let x = 0; x < width; x++) perp.push(height + x); }
+    else { for (let y = 0; y < height; y++) perp.push(y); }
+    for (const starts of placements) {
+      const next = grid.slice();
+      let p = 0;
+      for (let j = 0; j < clue.length; j++) {
+        const st = starts[j]!;
+        const ln = clue[j]!;
+        for (let i = p; i < st; i++) setLineCell(next, width, isRow, idx, i, EMPTY);
+        for (let i = st; i < st + ln; i++) setLineCell(next, width, isRow, idx, i, FILLED);
+        p = st + ln;
+      }
+      for (let i = p; i < len; i++) setLineCell(next, width, isRow, idx, i, EMPTY);
+      const solved = search(next, width, height, rows, cols, perp);
+      if (solved) return solved;
+      if (nodesUsed > nodeBudget) return null;
+    }
+    return null;
+  }
+  // Fallback: no line has a small placement count — single-cell branch
+  // (the old behaviour) on the most constrained line's first unknown cell.
   const pos = pickBranch(grid, width, height, rows, cols);
   if (pos < 0) return null;
   for (const value of [FILLED, EMPTY]) {
@@ -345,15 +1156,29 @@ function solvePuzzle(p: { width: number; height: number; rows: number[][]; cols:
   initScratch(width, height, rows, cols);
   // Node budget scales INVERSELY with puzzle size: the cost of one search node
   // grows with the grid, so a fixed node count would let big puzzles eat the
-  // whole 60 s wall. This keeps the worst-case total for a 10-puzzle set near
-  // ~30 s on this machine while still giving every puzzle thousands of nodes
-  // (the practice puzzles that this search can solve need under 200).
+  // whole 60 s wall. Kept small on purpose: puzzles this DFS can solve need
+  // under ~200 nodes; on the big puzzles the DFS only thrashes (thousands of
+  // placements per line, contradictions detected late), so a larger budget
+  // just burns time the local-search/LNS fallback needs.
   // Deterministic (no clock involved).
-  nodeBudget = Math.max(3000, Math.min(40000, Math.floor(12000000 / cells)));
+  nodeBudget = Math.max(200, Math.min(1000, Math.floor(1500000 / cells)));
   nodesUsed = 0;
+  debugBranchLogs = 0;
   const grid = new Int8Array(cells); // all UNKNOWN
   const solved = search(grid, width, height, rows, cols);
+  if (DEBUG) console.error(`[dbg] ${width}x${height} cells=${cells} nodes=${nodesUsed} budget=${nodeBudget} solved=${!!solved}`);
   if (solved) return solved;
+  // Exact DFS failed: try deterministic local search over row placements.
+  const ls = localSearch(p);
+  if (DEBUG) console.error(`[dbg] ${width}x${height} localSearch solved=${!!ls.solved} bestCost=${ls.bestCost}`);
+  if (ls.solved) return ls.solved;
+  // Local search stalled near a solution: Large-Neighbourhood Search —
+  // re-solve a few suspect rows exactly, with the rest fixed.
+  if (ls.bestGrid && ls.bestRows) {
+    const lnsSolved = lns(p, ls.bestGrid, ls.bestRows, ls.bestCost);
+    if (DEBUG) console.error(`[dbg] ${width}x${height} lns=${!!lnsSolved}`);
+    if (lnsSolved) return lnsSolved;
+  }
   // Budget exhausted or unsolvable: fall back to the line-solved partial grid
   // with remaining unknowns emptied, so the output format stays valid.
   const partial = new Int8Array(cells);
